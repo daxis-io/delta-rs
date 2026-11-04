@@ -66,6 +66,25 @@ pub async fn open(
     session: &SessionContext,
     limits: TaskLimits,
 ) -> Result<Arc<DeltaTableProvider>> {
+    open_with_cancellation(table_url, version, session, limits, || false).await
+}
+
+/// Open with caller cancellation observed between bounded task/effect handoffs.
+/// Browser handoffs yield to the event loop before checking the caller. One synchronous
+/// host effect or final file conversion is not preemptible; dropping the future still
+/// releases pending host work. Cancellation never returns a partially prepared provider.
+pub async fn open_with_cancellation(
+    table_url: &url::Url,
+    version: Option<u64>,
+    session: &SessionContext,
+    limits: TaskLimits,
+    cancelled: impl Fn() -> bool,
+) -> Result<Arc<DeltaTableProvider>> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    cooperate().await;
+    if cancelled() {
+        return Err(external(delta_kernel::Error::Cancelled));
+    }
     let root_bytes = table_url.as_str().len();
     // Two URL clones plus normalization's old/new serialization buffers.
     // A path separator adds one byte. This check precedes either clone.
@@ -137,7 +156,7 @@ pub async fn open(
     let evaluation = driver.allocate_evaluation().map_err(external)?;
     let mut load = SnapshotLoadTask::try_new(id, evaluation, &table_root, version, task_limits)
         .map_err(external)?;
-    let snapshot = drive(&mut load, &mut driver, task_limits).await?;
+    let snapshot = drive(&mut load, &mut driver, task_limits, &cancelled).await?;
     drop(driver);
     let host = JsonTaskHost::new(session, &origin, task_limits).map_err(external)?;
     let (id, mut driver) = AsyncOperationDriver::allocate(host, task_limits).map_err(external)?;
@@ -146,8 +165,13 @@ pub async fn open(
     let schema = snapshot.schema().clone();
     let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), task_limits)
         .map_err(external)?;
-    let metadata = drive(&mut scan, &mut driver, task_limits).await?;
+    let metadata = drive(&mut scan, &mut driver, task_limits, &cancelled).await?;
     drop(driver);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    cooperate().await;
+    if cancelled() {
+        return Err(external(delta_kernel::Error::Cancelled));
+    }
     let result = materialize::files_and_schema(
         &metadata,
         schema.as_ref(),
@@ -166,6 +190,11 @@ pub async fn open(
             origin_backing: roots,
         },
     )?;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    cooperate().await;
+    if cancelled() {
+        return Err(external(delta_kernel::Error::Cancelled));
+    }
     Ok(Arc::new(DeltaTableProvider {
         version: selected_version,
         schema: result.schema,
@@ -178,10 +207,44 @@ pub async fn open(
     }))
 }
 
+async fn cooperate() {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    datafusion::common::runtime::yield_now().await;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let mut pending = true;
+        futures::future::poll_fn(|cx| {
+            if std::mem::take(&mut pending) {
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+}
+
+fn check_cancelled<T: OperationTask>(
+    task: &mut T,
+    driver: &mut AsyncOperationDriver<JsonTaskHost<'_>>,
+    pending: Option<RequestKey>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    if cancelled() {
+        task.cancel(CancelReason::Caller);
+        // Before dispatch the task has a key but the driver has no outstanding effect.
+        driver.cancel(pending).map_err(external)?;
+        return Err(external(delta_kernel::Error::Cancelled));
+    }
+    Ok(())
+}
+
 async fn drive<T: OperationTask>(
     task: &mut T,
     driver: &mut AsyncOperationDriver<JsonTaskHost<'_>>,
     limits: TaskLimits,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<T::Output> {
     let cpu = CpuSlice::new(
         limits.limit(Resource::TurnRecords),
@@ -189,21 +252,14 @@ async fn drive<T: OperationTask>(
         limits.limit(Resource::TurnPlanNodes),
     )
     .map_err(external)?;
+    check_cancelled(task, driver, None, cancelled)?;
     let mut step = task.start(cpu).map_err(external)?;
     loop {
+        check_cancelled(task, driver, None, cancelled)?;
         step = match step {
             TaskStep::Yield => {
-                // A genuine scheduling boundary, independent of Tokio.
-                let mut pending = true;
-                futures::future::poll_fn(|cx| {
-                    if std::mem::take(&mut pending) {
-                        cx.waker().wake_by_ref();
-                        std::task::Poll::Pending
-                    } else {
-                        std::task::Poll::Ready(())
-                    }
-                })
-                .await;
+                cooperate().await;
+                check_cancelled(task, driver, None, cancelled)?;
                 task.progress(cpu).map_err(external)?
             }
             TaskStep::Execute(request) => {
@@ -212,13 +268,16 @@ async fn drive<T: OperationTask>(
                     .complete_effect(task.pending_work().map_err(external)?)
                     .await
                     .map_err(external)?;
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                cooperate().await;
+                check_cancelled(task, driver, Some(key), cancelled)?;
                 task.resume(key, driver.take_response(key).map_err(external)?, cpu)
                     .map_err(external)?
             }
             TaskStep::Complete(value) => return Ok(value),
             TaskStep::Failed(error) => return Err(external(error)),
             TaskStep::Cancelled => {
-                return Err(DataFusionError::Execution("Delta opening cancelled".into()));
+                return Err(external(delta_kernel::Error::Cancelled));
             }
         };
     }
@@ -280,3 +339,6 @@ fn external<E: std::error::Error + Send + Sync + 'static>(error: E) -> DataFusio
 
 #[cfg(all(test, feature = "qualification-fixture", not(target_arch = "wasm32")))]
 mod replay_parity;
+
+#[cfg(all(test, feature = "qualification-fixture", not(target_arch = "wasm32")))]
+mod cancellation;
