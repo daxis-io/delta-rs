@@ -9,7 +9,7 @@ use datafusion::execution::{context::SessionContext, object_store::ObjectStoreUr
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::{
-    PartitionedFile, file_groups::FileGroup, file_scan_config::FileScanConfigBuilder,
+    PartitionedFile, TableSchema, file_groups::FileGroup, file_scan_config::FileScanConfigBuilder,
     source::DataSourceExec,
 };
 use datafusion_datasource_parquet::{
@@ -30,6 +30,8 @@ mod materialize;
 pub struct DeltaTableProvider {
     version: u64,
     schema: SchemaRef,
+    table_schema: Option<TableSchema>,
+    logical_to_physical: Option<Vec<usize>>,
     origin: ObjectStoreUrl,
     files: Vec<PartitionedFile>,
     reader: Arc<dyn ParquetFileReaderFactory>,
@@ -42,7 +44,7 @@ impl DeltaTableProvider {
     }
 }
 
-/// Open a primitive unpartitioned JSON-history table using caller registrations.
+/// Open a primitive JSON-history table using caller registrations.
 /// This local future can be polled directly in a browser; dropping it drops all
 /// outstanding provider futures and metadata streams.
 ///
@@ -142,13 +144,14 @@ pub async fn open(
     let evaluation = driver.allocate_evaluation().map_err(external)?;
     let selected_version = snapshot.version();
     let schema = snapshot.schema().clone();
-    let mut scan =
-        ScanMetadataTask::try_new(id, evaluation, snapshot, task_limits).map_err(external)?;
+    let mut scan = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), task_limits)
+        .map_err(external)?;
     let metadata = drive(&mut scan, &mut driver, task_limits).await?;
     drop(driver);
     let result = materialize::files_and_schema(
         &metadata,
         schema.as_ref(),
+        snapshot.partition_columns(),
         &table_root,
         session,
         materialize::ConversionAdmission {
@@ -166,6 +169,8 @@ pub async fn open(
     Ok(Arc::new(DeltaTableProvider {
         version: selected_version,
         schema: result.schema,
+        table_schema: result.table_schema,
+        logical_to_physical: result.logical_to_physical,
         origin,
         files: result.files,
         reader,
@@ -237,15 +242,33 @@ impl TableProvider for DeltaTableProvider {
         // Default filter support is Unsupported: DataFusion retains the user
         // predicate above this standard scan. No Delta-statistics pruning.
         let source = Arc::new(
-            ParquetSource::new(self.schema.clone())
-                .with_parquet_file_reader_factory(self.reader.clone())
-                .with_pushdown_filters(false)
-                .with_enable_page_index(false)
-                .with_bloom_filter_on_read(false),
+            ParquetSource::new(
+                self.table_schema
+                    .clone()
+                    .unwrap_or_else(|| TableSchema::from(self.schema.clone())),
+            )
+            .with_parquet_file_reader_factory(self.reader.clone())
+            .with_pushdown_filters(false)
+            .with_enable_page_index(false)
+            .with_bloom_filter_on_read(false),
         );
+        let projected = match &self.logical_to_physical {
+            Some(mapping) => Some(
+                projection
+                    .map_or_else(|| (0..mapping.len()).collect(), |indices| indices.clone())
+                    .into_iter()
+                    .map(|index| {
+                        mapping.get(index).copied().ok_or_else(|| {
+                            DataFusionError::Plan("Delta projection index out of range".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            None => projection.cloned(),
+        };
         let config = FileScanConfigBuilder::new(self.origin.clone(), source)
             .with_file_group(FileGroup::new(self.files.clone()))
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projected)?
             .with_limit(limit)
             .build();
         Ok(DataSourceExec::from_data_source(config))
