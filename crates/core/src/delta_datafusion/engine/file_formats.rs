@@ -259,7 +259,13 @@ fn execute_iter(
     let stream = execute_stream(exec, ctx)
         .map_err(Error::generic_err)?
         .map_err(Error::generic_err)
-        .map_ok(|batch| Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>);
+        .map_ok(|batch| {
+            // Kernel row visitors read leaves directly, including children of null actions.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let batch =
+                delta_kernel::engine::arrow_data::fix_nested_null_masks(batch.into()).into();
+            Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
+        });
 
     Ok(Box::new(BlockingStreamIterator {
         stream: Some(Box::pin(stream)),
